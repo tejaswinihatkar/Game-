@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import './App.css';
 
 type Difficulty = { id: string; name: string; rows: number; cols: number; time: number; pairs: number };
@@ -12,23 +12,41 @@ const DIFFICULTIES: Record<string, Difficulty> = {
 const FRUITS = ['🍎', '🍌', '🍊', '🍇', '🍍', '🍉', '🍓', '🍒', '🥝', '🥥'];
 
 type Card = { id: number; fruit: string; isFlipped: boolean; isMatched: boolean };
-type GameStatus = 'menu' | 'playing' | 'win' | 'lose';
+type GameStatus = 'menu' | 'playing' | 'win' | 'lose' | 'tie';
+type TurnTracker = 'player' | 'ai';
+
+// For the AI to remember what cards it has seen
+type MemoryItem = { index: number; fruit: string };
 
 function App() {
   const [status, setStatus] = useState<GameStatus>('menu');
   const [difficulty, setDifficulty] = useState<Difficulty>(DIFFICULTIES.easy);
   const [cards, setCards] = useState<Card[]>([]);
   const [flippedIndices, setFlippedIndices] = useState<number[]>([]);
-  const [score, setScore] = useState(0);
-  const [timeLeft, setTimeLeft] = useState(0);
+  
+  const [playerScore, setPlayerScore] = useState(0);
+  const [aiScore, setAiScore] = useState(0);
+  const [currentTurn, setCurrentTurn] = useState<TurnTracker>('player');
+  const [memory, setMemory] = useState<MemoryItem[]>([]);
+  const isProcessingRef = useRef(false);
 
-  // Initialize Game
+  // Use refs to always have access to the latest state in async callbacks
+  const cardsRef = useRef(cards);
+  cardsRef.current = cards;
+  const flippedRef = useRef(flippedIndices);
+  flippedRef.current = flippedIndices;
+  const statusRef = useRef(status);
+  statusRef.current = status;
+
   const initGame = useCallback((diff: Difficulty) => {
     setDifficulty(diff);
     setStatus('playing');
-    setScore(0);
-    setTimeLeft(diff.time);
+    setPlayerScore(0);
+    setAiScore(0);
+    setCurrentTurn('player');
+    setMemory([]);
     setFlippedIndices([]);
+    isProcessingRef.current = false;
     
     // Select subset of fruits for the difficulty
     const selectedFruits = [...FRUITS].slice(0, diff.pairs);
@@ -48,75 +66,177 @@ function App() {
     })));
   }, []);
 
-  // Timer Effect
-  useEffect(() => {
-    if (status !== 'playing') return;
-    const timer = setInterval(() => {
-      setTimeLeft(prev => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          setStatus('lose');
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [status]);
-
-  // Win condition check
+  // Check Win Condition based on pairs matched
   useEffect(() => {
     if (status === 'playing' && cards.length > 0) {
       if (cards.every(c => c.isMatched)) {
-        setStatus('win');
+        if (playerScore > aiScore) setStatus('win');
+        else if (aiScore > playerScore) setStatus('lose');
+        else setStatus('tie');
       }
     }
-  }, [cards, status]);
+  }, [cards, status, playerScore, aiScore]);
 
-  const handleCardClick = (index: number) => {
-    // Ignore if not playing, or clicks are already processing, or card is already flipped/matched
-    if (status !== 'playing') return;
-    if (flippedIndices.length >= 2) return;
-    if (cards[index].isFlipped || cards[index].isMatched) return;
+  // Core flip-and-match logic used by both player and AI
+  const flipCard = useCallback((index: number, isAiAction: boolean) => {
+    const currentCards = cardsRef.current;
+    const currentFlipped = flippedRef.current;
+
+    if (currentCards[index]?.isFlipped || currentCards[index]?.isMatched) return;
+    if (currentFlipped.length >= 2) return;
+
+    // Record in memory
+    setMemory(prev => {
+      const exists = prev.find(m => m.index === index);
+      if (exists) return prev;
+      return [...prev, { index, fruit: currentCards[index].fruit }];
+    });
 
     // Flip the card
     setCards(prev => {
       const newCards = [...prev];
-      newCards[index].isFlipped = true;
+      newCards[index] = { ...newCards[index], isFlipped: true };
       return newCards;
     });
 
-    const newFlipped = [...flippedIndices, index];
+    const newFlipped = [...currentFlipped, index];
     setFlippedIndices(newFlipped);
 
     // Matching logic
     if (newFlipped.length === 2) {
       const [firstIdx, secondIdx] = newFlipped;
-      if (cards[firstIdx].fruit === cards[secondIdx].fruit) {
-        // Match!
+      const isMatch = currentCards[firstIdx].fruit === currentCards[secondIdx].fruit;
+
+      if (isMatch) {
+        // Match found!
         setTimeout(() => {
           setCards(prev => {
             const newCards = [...prev];
-            newCards[firstIdx].isMatched = true;
-            newCards[secondIdx].isMatched = true;
+            newCards[firstIdx] = { ...newCards[firstIdx], isMatched: true };
+            newCards[secondIdx] = { ...newCards[secondIdx], isMatched: true };
             return newCards;
           });
-          setScore(s => s + 100);
+          
+          if (isAiAction) setAiScore(s => s + 100);
+          else setPlayerScore(s => s + 100);
+          
           setFlippedIndices([]);
-        }, 600);
+          // The current player keeps their turn on a match
+          // For AI, we set isProcessingRef to false so it can try again
+          if (isAiAction) {
+            isProcessingRef.current = false;
+          }
+        }, 800);
       } else {
-        // No match
+        // No match — flip cards back and switch turns
         setTimeout(() => {
           setCards(prev => {
             const newCards = [...prev];
-            newCards[firstIdx].isFlipped = false;
-            newCards[secondIdx].isFlipped = false;
+            newCards[firstIdx] = { ...newCards[firstIdx], isFlipped: false };
+            newCards[secondIdx] = { ...newCards[secondIdx], isFlipped: false };
             return newCards;
           });
           setFlippedIndices([]);
-        }, 1000); // 1s delay before flipping back
+          setCurrentTurn(prev => prev === 'player' ? 'ai' : 'player');
+          isProcessingRef.current = false;
+        }, 1200);
       }
     }
+  }, []);
+
+  // Handle AI turn
+  useEffect(() => {
+    if (currentTurn !== 'ai' || status !== 'playing') return;
+    if (isProcessingRef.current) return;
+
+    const runAiTurn = async () => {
+      isProcessingRef.current = true;
+
+      const currentCards = cardsRef.current;
+      const unmatchedIndices = currentCards
+        .map((c, i) => (!c.isMatched ? i : -1))
+        .filter(i => i !== -1);
+      
+      if (unmatchedIndices.length < 2) return;
+
+      // Add delay so it feels natural
+      await new Promise(r => setTimeout(r, 1500));
+
+      // Safety check: game might have ended during delay
+      if (statusRef.current !== 'playing') return;
+
+      let choices: number[];
+
+      try {
+        const payload = {
+          difficulty: difficulty.id,
+          boardState: {
+            totalCards: currentCards.length,
+            memory: memory,
+            matchedCards: currentCards
+              .map((c, i) => (c.isMatched ? i : -1))
+              .filter(i => i !== -1),
+          },
+        };
+
+        const res = await fetch('/api/ai-turn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+
+        const data = await res.json();
+        choices = data.choices;
+
+        // Re-read unmatched indices from latest state
+        const latestCards = cardsRef.current;
+        const latestUnmatched = latestCards
+          .map((c, i) => (!c.isMatched ? i : -1))
+          .filter(i => i !== -1);
+
+        // Validate AI response
+        if (
+          !Array.isArray(choices) ||
+          choices.length !== 2 ||
+          choices[0] === choices[1] ||
+          !latestUnmatched.includes(choices[0]) ||
+          !latestUnmatched.includes(choices[1])
+        ) {
+          console.warn('AI returned invalid choices, falling back to random.');
+          choices = pickRandomPair(latestUnmatched);
+        }
+      } catch (err) {
+        console.error('Failed to call AI API, using random fallback:', err);
+        const latestCards = cardsRef.current;
+        const latestUnmatched = latestCards
+          .map((c, i) => (!c.isMatched ? i : -1))
+          .filter(i => i !== -1);
+        choices = pickRandomPair(latestUnmatched);
+      }
+
+      // Flip first card
+      flipCard(choices[0], true);
+      // Delay between flips
+      await new Promise(r => setTimeout(r, 800));
+      // Flip second card
+      flipCard(choices[1], true);
+    };
+
+    runAiTurn();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentTurn, status]);
+
+  // Utility: pick two random unmatched indices
+  function pickRandomPair(unmatchedIndices: number[]): number[] {
+    const shuffled = [...unmatchedIndices].sort(() => Math.random() - 0.5);
+    return [shuffled[0], shuffled[1]];
+  }
+
+  const handleCardClick = (index: number) => {
+    if (status !== 'playing') return;
+    if (currentTurn === 'ai') return; // Prevent human clicks during AI turn
+    if (isProcessingRef.current) return;
+    flipCard(index, false);
   };
 
   const getGridClass = () => {
@@ -129,15 +249,20 @@ function App() {
   return (
     <div className="app-container">
       {status !== 'menu' && (
-        <header className="glass-panel">
-          <div className="level-indicator">Level: {difficulty.name}</div>
+        <header className="glass-panel" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', textAlign: 'center' }}>
           <div className="score-display">
-            <span className="stat-label">Score</span>
-            <span className="stat-value">{score}</span>
+             <span className="stat-label">You</span>
+             <span className="stat-value">{playerScore}</span>
+             {currentTurn === 'player' && <div style={{width: 8, height: 8, background: 'var(--color-success)', borderRadius: '50%', marginTop: 4}}/>}
           </div>
-          <div className={`timer-display ${timeLeft <= 10 ? 'low-time' : ''}`}>
-            <span className="stat-label">Time</span>
-            <span className="stat-value">{Math.floor(timeLeft / 60)}:{(timeLeft % 60).toString().padStart(2, '0')}</span>
+          <div className="level-indicator" style={{ alignSelf: 'center' }}>
+            Level: {difficulty.name}
+            <div style={{fontSize: '0.9rem', color: 'var(--color-text-main)', marginTop: 4}}>{currentTurn === 'player' ? "Your Turn" : "AI Thinking..."}</div>
+          </div>
+          <div className="score-display">
+            <span className="stat-label">AI</span>
+            <span className="stat-value">{aiScore}</span>
+            {currentTurn === 'ai' && <div style={{width: 8, height: 8, background: '#ff4757', borderRadius: '50%', marginTop: 4}}/>}
           </div>
         </header>
       )}
@@ -159,7 +284,7 @@ function App() {
         )}
       </main>
 
-      {(status === 'menu' || status === 'win' || status === 'lose') && (
+      {(status === 'menu' || status === 'win' || status === 'lose' || status === 'tie') && (
         <div className="menu-overlay">
           <div className="menu-content glass-panel">
             {status === 'menu' && (
@@ -176,7 +301,7 @@ function App() {
             {status === 'win' && (
               <>
                 <h1 className="menu-title text-gradient" style={{ color: 'var(--color-success)' }}>You Won!</h1>
-                <h2 style={{ fontSize: '2rem', marginBottom: '1rem' }}>Final Score: {score + timeLeft * 10}</h2>
+                <h2 style={{ fontSize: '1.5rem', marginBottom: '1rem' }}>You: {playerScore} | AI: {aiScore}</h2>
                 <div style={{ display: 'flex', gap: '1rem' }}>
                   <button className="btn btn-primary" onClick={() => initGame(difficulty)}>Play Again</button>
                   <button className="btn" onClick={() => setStatus('menu')}>Menu</button>
@@ -186,10 +311,21 @@ function App() {
 
             {status === 'lose' && (
               <>
-                <h1 className="menu-title" style={{ color: '#ff4757', WebkitTextFillColor: '#ff4757' }}>Time's Up!</h1>
-                <h2 style={{ fontSize: '2rem', marginBottom: '1rem' }}>Score: {score}</h2>
+                <h1 className="menu-title" style={{ color: '#ff4757', WebkitTextFillColor: '#ff4757' }}>AI Wins!</h1>
+                <h2 style={{ fontSize: '1.5rem', marginBottom: '1rem' }}>You: {playerScore} | AI: {aiScore}</h2>
                 <div style={{ display: 'flex', gap: '1rem' }}>
                   <button className="btn btn-primary" onClick={() => initGame(difficulty)}>Try Again</button>
+                  <button className="btn" onClick={() => setStatus('menu')}>Menu</button>
+                </div>
+              </>
+            )}
+
+            {status === 'tie' && (
+              <>
+                <h1 className="menu-title text-gradient" style={{ color: '#ffa502' }}>It's a Tie!</h1>
+                <h2 style={{ fontSize: '1.5rem', marginBottom: '1rem' }}>Both scored: {playerScore}</h2>
+                <div style={{ display: 'flex', gap: '1rem' }}>
+                  <button className="btn btn-primary" onClick={() => initGame(difficulty)}>Rematch</button>
                   <button className="btn" onClick={() => setStatus('menu')}>Menu</button>
                 </div>
               </>
